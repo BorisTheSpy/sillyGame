@@ -36,11 +36,14 @@ MAX_FALL = 14.0
 MOVE_SPEED = 5.6
 GROUND_ACCEL = 0.9
 AIR_ACCEL = 0.45
-GROUND_FRICTION = 0.82
+GROUND_FRICTION = 0.65
 COYOTE_FRAMES = 6
 JUMP_BUFFER_FRAMES = 6
 
 DOUBLE_JUMP_KILLS = 7
+AVATAR_KILLS = 15
+AVATAR_DURATION = 600  # 10 seconds at 60 FPS
+AVATAR_RANGE = 220
 DOUBLE_JUMP_CHARGES = 10
 JETBOOTS_KILLS = 20
 SAHUR_KILLS = 50
@@ -1017,6 +1020,242 @@ class Lightning:
 
 
 # ---------------------------------------------------------------------------
+# Avatar State element attacks
+# ---------------------------------------------------------------------------
+
+
+class FireBolt:
+    """Avatar fire attack: homing fireball with flame trail that explodes on hit."""
+
+    def __init__(self, x, y, target):
+        self.x = float(x)
+        self.y = float(y)
+        self.target = target
+        self.vx = 0.0
+        self.vy = 0.0
+        self.life = 70
+        self.dead = False
+        self.damage = 2
+        self.trail: list[tuple[float, float]] = []
+
+    def update(self, game):
+        self.life -= 1
+        target_alive = self.target is not None and not self.target.dead
+        if self.life <= 0 or not target_alive:
+            self._explode(game)
+            return
+        tx, ty = self.target.rect.center
+        dx, dy = tx - self.x, ty - self.y
+        d = math.hypot(dx, dy) or 1
+        seek = 1.4
+        self.vx = self.vx * 0.85 + (dx / d) * seek
+        self.vy = self.vy * 0.85 + (dy / d) * seek
+        cap = 7.5
+        sp = math.hypot(self.vx, self.vy)
+        if sp > cap:
+            self.vx *= cap / sp
+            self.vy *= cap / sp
+        self.x += self.vx
+        self.y += self.vy
+        self.trail.append((self.x, self.y))
+        if len(self.trail) > 9:
+            self.trail.pop(0)
+        if d < 14:
+            self._explode(game)
+
+    def _explode(self, game):
+        radius = 34
+        game.effects.append(Explosion(self.x, self.y, radius))
+        for e in game.enemies:
+            if e.dead:
+                continue
+            if math.hypot(e.rect.centerx - self.x, e.rect.centery - self.y) <= radius:
+                e.hit(self.damage, knockback_y=-2)
+        self.dead = True
+
+    def draw(self, surf):
+        for i, (tx, ty) in enumerate(self.trail):
+            t = (i + 1) / len(self.trail)
+            r = int(7 * t) + 2
+            s = pygame.Surface((r * 2 + 2, r * 2 + 2), pygame.SRCALPHA)
+            pygame.draw.circle(s, (255, 90, 30, int(160 * t)), (r + 1, r + 1), r)
+            pygame.draw.circle(s, (255, 200, 80, int(220 * t)), (r + 1, r + 1), max(1, r - 2))
+            surf.blit(s, (int(tx - r - 1), int(ty - r - 1)))
+        cx, cy = int(self.x), int(self.y)
+        pygame.draw.circle(surf, (255, 120, 40), (cx, cy), 9)
+        pygame.draw.circle(surf, (255, 220, 90), (cx, cy), 6)
+        pygame.draw.circle(surf, (255, 255, 230), (cx, cy), 3)
+
+
+class EarthSpike:
+    """Avatar earth attack: jagged rocky pillar that erupts from the ground beneath the target."""
+
+    def __init__(self, x, ground_y):
+        self.x = float(x)
+        self.ground_y = float(ground_y)
+        self.height = 0.0
+        self.max_height = 64.0
+        self.life = 38
+        self.dead = False
+        self.damage = 2
+        self.hit_set: set[int] = set()
+
+    @property
+    def rect(self) -> pygame.Rect:
+        return pygame.Rect(int(self.x - 16), int(self.ground_y - self.height), 32, int(self.height) + 1)
+
+    def update(self, game):
+        self.life -= 1
+        if self.height < self.max_height:
+            self.height = min(self.max_height, self.height + 9)
+        for e in game.enemies:
+            if e.dead or id(e) in self.hit_set:
+                continue
+            if self.rect.colliderect(e.rect):
+                e.hit(self.damage, knockback_y=-5)
+                self.hit_set.add(id(e))
+        if self.life <= 0:
+            self.dead = True
+
+    def draw(self, surf):
+        if self.height < 2:
+            return
+        x = int(self.x)
+        gy = int(self.ground_y)
+        h = self.height
+        pts = [
+            (x - 16, gy),
+            (x - 11, gy - h * 0.45),
+            (x - 5, gy - h * 0.8),
+            (x, gy - h),
+            (x + 6, gy - h * 0.85),
+            (x + 12, gy - h * 0.5),
+            (x + 16, gy),
+        ]
+        pygame.draw.polygon(surf, (96, 72, 52), pts)
+        pygame.draw.polygon(surf, (52, 38, 26), pts, 2)
+        pygame.draw.line(surf, (150, 118, 88), (x - 4, gy - h * 0.3), (x + 2, gy - h * 0.7), 2)
+        pygame.draw.line(surf, (150, 118, 88), (x + 4, gy - h * 0.5), (x + 9, gy - h * 0.18), 1)
+        pygame.draw.polygon(surf, (130, 100, 70), [(x - 2, gy - h), (x + 3, gy - h * 0.92), (x, gy - h * 0.78)])
+
+
+class WaterWhip:
+    """Avatar water attack: curling stream from caster to target, damages enemies along its path."""
+
+    def __init__(self, source_xy, target):
+        self.sx = float(source_xy[0])
+        self.sy = float(source_xy[1])
+        self.target = target
+        self.life = 16
+        self.max_life = 16
+        self.dead = False
+        self.damage = 1
+        self.tick = 0
+
+    def update(self, game):
+        self.life -= 1
+        self.tick += 1
+        if self.life <= 0 or self.target is None or self.target.dead:
+            if self.life <= 0:
+                self.dead = True
+            return
+        if self.tick % 4 != 0:
+            return
+        tx, ty = self.target.rect.center
+        dx, dy = tx - self.sx, ty - self.sy
+        seglen2 = dx * dx + dy * dy
+        if seglen2 == 0:
+            return
+        for e in game.enemies:
+            if e.dead:
+                continue
+            ex, ey = e.rect.center
+            t = max(0.0, min(1.0, ((ex - self.sx) * dx + (ey - self.sy) * dy) / seglen2))
+            px, py = self.sx + t * dx, self.sy + t * dy
+            if math.hypot(ex - px, ey - py) < 18:
+                e.hit(self.damage, knockback_x=dx * 0.04)
+
+    def draw(self, surf):
+        if self.target is None or self.target.dead:
+            return
+        tx, ty = self.target.rect.center
+        dx, dy = tx - self.sx, ty - self.sy
+        d = math.hypot(dx, dy) or 1
+        nx, ny = -dy / d, dx / d
+        segs = 16
+        prev = (self.sx, self.sy)
+        phase = self.tick * 0.55
+        fade = self.life / self.max_life
+        for i in range(1, segs + 1):
+            tt = i / segs
+            wave = math.sin(tt * math.pi * 2.2 + phase) * 11 * (1 - tt)
+            cx = self.sx + dx * tt + nx * wave
+            cy = self.sy + dy * tt + ny * wave
+            pygame.draw.line(surf, (50, 130, 220), prev, (cx, cy), 7)
+            pygame.draw.line(surf, (130, 200, 255), prev, (cx, cy), 4)
+            pygame.draw.line(surf, (230, 245, 255), prev, (cx, cy), 1)
+            prev = (cx, cy)
+        r = int(9 * fade) + 3
+        s = pygame.Surface((r * 2 + 4, r * 2 + 4), pygame.SRCALPHA)
+        pygame.draw.circle(s, (130, 200, 255, 200), (r + 2, r + 2), r)
+        pygame.draw.circle(s, (240, 250, 255, 230), (r + 2, r + 2), max(1, r - 3))
+        surf.blit(s, (int(tx - r - 2), int(ty - r - 2)))
+
+
+class AirGust:
+    """Avatar air attack: expanding swirl that knocks enemies back."""
+
+    def __init__(self, x, y):
+        self.x = float(x)
+        self.y = float(y)
+        self.life = 22
+        self.max_life = 22
+        self.dead = False
+        self.radius = 0.0
+        self.max_radius = 80.0
+        self.hit_set: set[int] = set()
+        self.damage = 1
+
+    def update(self, game):
+        self.life -= 1
+        progress = 1 - self.life / self.max_life
+        self.radius = self.max_radius * progress
+        for e in game.enemies:
+            if e.dead or id(e) in self.hit_set:
+                continue
+            d = math.hypot(e.rect.centerx - self.x, e.rect.centery - self.y)
+            if d <= self.radius:
+                kx = (e.rect.centerx - self.x) / max(d, 1) * 8
+                e.hit(self.damage, knockback_x=kx, knockback_y=-3)
+                self.hit_set.add(id(e))
+        if self.life <= 0:
+            self.dead = True
+
+    def draw(self, surf):
+        fade = self.life / self.max_life
+        for i in range(3):
+            r = self.radius - i * 9
+            if r <= 2:
+                continue
+            alpha = int(210 * fade * (1 - i * 0.25))
+            size = int(r * 2) + 4
+            s = pygame.Surface((size, size), pygame.SRCALPHA)
+            pygame.draw.circle(s, (220, 240, 255, alpha), (size // 2, size // 2), int(r), 2)
+            surf.blit(s, (int(self.x - size // 2), int(self.y - size // 2)))
+        spin = (self.max_life - self.life) * 0.35
+        for k in range(8):
+            ang = k / 8 * math.tau + spin
+            rr = self.radius * 0.65
+            wx = self.x + math.cos(ang) * rr
+            wy = self.y + math.sin(ang) * rr
+            pygame.draw.circle(surf, (255, 255, 255), (int(wx), int(wy)), 3)
+            tail_ang = ang - 0.4
+            twx = self.x + math.cos(tail_ang) * rr * 0.85
+            twy = self.y + math.sin(tail_ang) * rr * 0.85
+            pygame.draw.circle(surf, (210, 230, 255), (int(twx), int(twy)), 2)
+
+
+# ---------------------------------------------------------------------------
 # Weapon fire functions
 # ---------------------------------------------------------------------------
 
@@ -1202,6 +1441,10 @@ class Player:
         self.double_jump_unlocked = False
         self.double_jump_charges = 0
         self.jetboots_unlocked = False
+        # avatar state
+        self.avatar_timer = 0
+        self.avatar_element_idx = 0
+        self.avatar_glow_phase = 0.0
         # responsiveness aids
         self.coyote_timer = 0
         self.jump_buffer = 0
@@ -1218,7 +1461,69 @@ class Player:
         self.weapon = name
         self.ammo = WEAPONS[name].ammo
 
+    def enter_avatar_state(self):
+        self.avatar_timer = AVATAR_DURATION
+        self.avatar_element_idx = 0
+        self.avatar_glow_phase = 0.0
+
+    def _find_avatar_targets(self, game: "Game"):
+        cx, cy = self.rect.center
+        r2 = AVATAR_RANGE * AVATAR_RANGE
+        targets = []
+        nearest = None
+        nearest_d2 = r2 + 1
+        for e in game.enemies:
+            if e.dead:
+                continue
+            ex, ey = e.rect.center
+            dx, dy = ex - cx, ey - cy
+            d2 = dx * dx + dy * dy
+            if d2 <= r2:
+                targets.append(e)
+                if d2 < nearest_d2:
+                    nearest_d2 = d2
+                    nearest = e
+        return targets, nearest
+
+    def _ground_y_for(self, game: "Game", target) -> int:
+        # Use the enemy's bottom as the spike origin if it's grounded; otherwise
+        # search downward from its position for the nearest platform top.
+        bottom = target.rect.bottom
+        if getattr(target, "on_ground", False):
+            return bottom
+        candidates = [bottom]
+        for rect, _side in game.platforms:
+            if rect.left <= target.rect.centerx <= rect.right and rect.top >= target.rect.centery:
+                candidates.append(rect.top)
+        return min(candidates) if candidates else bottom
+
+    def _update_avatar(self, game: "Game"):
+        self.avatar_timer -= 1
+        self.avatar_glow_phase += 0.18
+        targets, nearest = self._find_avatar_targets(game)
+        if not targets:
+            return
+        if nearest.rect.centerx >= self.rect.centerx:
+            self.facing = 1
+        else:
+            self.facing = -1
+        cx, cy = self.rect.center
+        for target in targets:
+            element = self.avatar_element_idx % 4
+            if element == 0:  # fire
+                game.effects.append(FireBolt(cx + self.facing * 10, cy - 4, target))
+            elif element == 1:  # earth
+                ground_y = self._ground_y_for(game, target)
+                game.effects.append(EarthSpike(target.rect.centerx, ground_y))
+            elif element == 2:  # water
+                game.effects.append(WaterWhip((cx, cy - 4), target))
+            else:  # air
+                game.effects.append(AirGust(target.rect.centerx, target.rect.centery))
+            self.avatar_element_idx += 1
+
     def try_fire(self, game: "Game"):
+        if self.avatar_timer > 0:
+            return
         if self.cooldown > 0:
             return
         spec = WEAPONS[self.weapon]
@@ -1249,7 +1554,7 @@ class Player:
         else:
             if self.on_ground:
                 self.vx *= GROUND_FRICTION
-                if abs(self.vx) < 0.15:
+                if abs(self.vx) < 0.35:
                     self.vx = 0
             # airborne, no input: keep momentum
 
@@ -1304,6 +1609,8 @@ class Player:
             self.cooldown -= 1
         if self.katana_timer > 0:
             self.katana_timer -= 1
+        if self.avatar_timer > 0:
+            self._update_avatar(game)
 
         # refresh coyote timer on ground, decay otherwise
         if self.on_ground:
@@ -1401,7 +1708,28 @@ class Player:
         else:
             idx = 0  # idle
         sprite = frames[idx]
-        surf.blit(sprite, sprite.get_rect(midbottom=self.rect.midbottom))
+        if self.avatar_timer > 0:
+            cx, cy = self.rect.center
+            pulse = 0.7 + 0.3 * math.sin(self.avatar_glow_phase)
+            for i, base_r in enumerate((46, 34, 22)):
+                r = int(base_r * pulse) + 4
+                alpha = (60, 110, 170)[i]
+                glow = pygame.Surface((r * 2, r * 2), pygame.SRCALPHA)
+                pygame.draw.circle(glow, (90, 170, 255, alpha), (r, r), r)
+                surf.blit(glow, (cx - r, cy - r), special_flags=pygame.BLEND_RGBA_ADD)
+            tinted = sprite.copy()
+            blue = pygame.Surface(tinted.get_size(), pygame.SRCALPHA)
+            blue.fill((80, 160, 255, 90))
+            tinted.blit(blue, (0, 0), special_flags=pygame.BLEND_RGBA_ADD)
+            surf.blit(tinted, tinted.get_rect(midbottom=self.rect.midbottom))
+            for k in range(5):
+                ang = self.avatar_glow_phase * 1.3 + k * (math.tau / 5)
+                rr = 24 + math.sin(self.avatar_glow_phase * 2 + k) * 4
+                px = cx + math.cos(ang) * rr
+                py = cy + math.sin(ang) * rr * 0.85
+                pygame.draw.circle(surf, (200, 230, 255), (int(px), int(py)), 2)
+        else:
+            surf.blit(sprite, sprite.get_rect(midbottom=self.rect.midbottom))
         kr = self.katana_rect()
         if kr is not None:
             # draw katana blade
@@ -1544,8 +1872,23 @@ class Enemy:
 
     def draw(self, surf):
         img = self.frames[self.anim_frame % len(self.frames)]
-        if self.flash > 0:
+        tint_palette = (
+            (255, 220, 170),
+            (255, 180, 120),
+            (255, 130, 90),
+            (255, 90, 70),
+            (230, 50, 50),
+        )
+        if self.speed_mult > 1.0:
+            tier = min(int(round((self.speed_mult - 1.0) / 0.15)) - 1, len(tint_palette) - 1)
+            tier = max(tier, 0)
             img = img.copy()
+            tint = pygame.Surface(img.get_size(), pygame.SRCALPHA)
+            tint.fill((*tint_palette[tier], 255))
+            img.blit(tint, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        if self.flash > 0:
+            if self.speed_mult <= 1.0:
+                img = img.copy()
             mask = pygame.Surface(img.get_size(), pygame.SRCALPHA)
             mask.fill((255, 255, 255, 140))
             img.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
@@ -1737,6 +2080,7 @@ class Game:
         self.score = 0
         self.kills = 0
         self.kills_on_original = 0
+        self.alerts: list[list] = []
         self.waterfall_offset = 0.0
         self.death_message = ""
         if to_menu:
@@ -1775,6 +2119,9 @@ class Game:
         # fallback
         self.crate = Crate(SCREEN_W // 2, 490, self.crate_sprite)
 
+    def _show_alert(self, text: str, color: tuple = (255, 240, 120), frames: int = 180):
+        self.alerts.append([text, color, frames, frames])
+
     def _on_kill(self):
         self.kills += 1
         if self.current_map_id == "original":
@@ -1785,8 +2132,13 @@ class Game:
         ):
             self.player.double_jump_unlocked = True
             self.player.double_jump_charges = DOUBLE_JUMP_CHARGES
+            self._show_alert("DOUBLE JUMP UNLOCKED!", (120, 220, 255))
         if self.kills >= JETBOOTS_KILLS and not self.player.jetboots_unlocked:
             self.player.jetboots_unlocked = True
+            self._show_alert("JET BOOTS UNLOCKED! (hold jump)", (255, 180, 80))
+        if self.kills > 0 and self.kills % AVATAR_KILLS == 0:
+            self.player.enter_avatar_state()
+            self._show_alert("AVATAR STATE!", (120, 200, 255), frames=180)
         if (
             self.kills_on_original >= SAHUR_KILLS
             and not self.unlocks.get("sahur_skin")
@@ -1861,6 +2213,9 @@ class Game:
     def update(self):
         if self.state != "PLAYING":
             return
+        for a in self.alerts:
+            a[2] -= 1
+        self.alerts[:] = [a for a in self.alerts if a[2] > 0]
         keys = pygame.key.get_pressed()
         # fire held
         if keys[pygame.K_x] or keys[pygame.K_j] or keys[pygame.K_LCTRL]:
@@ -2067,12 +2422,18 @@ class Game:
         # score
         txt = self.font.render(f"Crates: {self.score}", True, TEXT_COLOR)
         surf.blit(txt, (14, 10))
-        # weapon
-        spec = WEAPONS[self.player.weapon]
-        ammo = "∞" if self.player.ammo < 0 else str(self.player.ammo)
-        wtxt = self.font.render(
-            f"{self.player.weapon}   [{ammo}]", True, spec.color
-        )
+        # weapon (or avatar status)
+        if self.player.avatar_timer > 0:
+            secs = self.player.avatar_timer / FPS
+            wtxt = self.font.render(
+                f"AVATAR STATE   [{secs:.1f}s]", True, (140, 210, 255)
+            )
+        else:
+            spec = WEAPONS[self.player.weapon]
+            ammo = "∞" if self.player.ammo < 0 else str(self.player.ammo)
+            wtxt = self.font.render(
+                f"{self.player.weapon}   [{ammo}]", True, spec.color
+            )
         surf.blit(wtxt, (14, 34))
         # high score
         hs = self.font.render(f"High Score: {self.high_score}", True, ACCENT)
@@ -2084,6 +2445,19 @@ class Game:
             (180, 180, 210),
         )
         surf.blit(hint, (14, SCREEN_H - 20))
+        # unlock alerts
+        y = 80
+        for text, color, remaining, total in self.alerts:
+            fade = min(1.0, remaining / 30.0)
+            alpha = int(255 * fade)
+            label = self.font_big.render(text, True, color)
+            label.set_alpha(alpha)
+            bg = pygame.Surface((label.get_width() + 32, label.get_height() + 16), pygame.SRCALPHA)
+            bg.fill((0, 0, 0, int(160 * fade)))
+            x = SCREEN_W // 2 - bg.get_width() // 2
+            surf.blit(bg, (x, y - 8))
+            surf.blit(label, (SCREEN_W // 2 - label.get_width() // 2, y))
+            y += bg.get_height() + 6
 
     def _draw_menu(self, surf):
         dim = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
