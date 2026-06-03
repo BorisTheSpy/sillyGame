@@ -986,8 +986,8 @@ class FlameCone:
     @property
     def rect(self):
         if self.dir >= 0:
-            return pygame.Rect(int(self.x), int(self.y - 8), 48, 20)
-        return pygame.Rect(int(self.x - 48), int(self.y - 8), 48, 20)
+            return pygame.Rect(int(self.x), int(self.y - 8), 160, 20)
+        return pygame.Rect(int(self.x - 160), int(self.y - 8), 160, 20)
 
 
 class Lightning:
@@ -1320,11 +1320,11 @@ def fire_flamethrower(player: "Player", game: "Game"):
         FlameCone(player.rect.centerx + d * 6, player.rect.centery + 2, d)
     )
     # every few shots, drop a fire patch at ground beneath flame
-    if random.random() < 0.35:
+    if player.on_ground and random.random() < 0.35:
         # find ground below player
-        gy = find_ground_below(game, player.rect.centerx + d * 24)
+        gy = find_ground_below(game, player.rect.centerx + d * 80, player.rect.bottom)
         if gy is not None:
-            game.fire_patches.append(FirePatch(player.rect.centerx + d * 24, gy - 6))
+            game.fire_patches.append(FirePatch(player.rect.centerx + d * 80, gy - 6))
 
 
 def fire_katana(player: "Player", game: "Game"):
@@ -1381,12 +1381,11 @@ def fire_lightning(player: "Player", game: "Game"):
         t.hit(2, knockback_x=0, knockback_y=-1)
 
 
-def find_ground_below(game: "Game", x: float) -> float | None:
+def find_ground_below(game: "Game", x: float, y: float) -> float | None:
     best = None
     for rect, _side in game.platforms:
-        if rect.left <= x <= rect.right:
+        if rect.left <= x <= rect.right and rect.top >= y:
             if best is None or rect.top < best:
-                # only consider grounds below or at
                 best = rect.top
     return best
 
@@ -1581,13 +1580,17 @@ class Player:
                 g = GRAVITY * FAST_FALL_MULT
             self.vy = min(self.vy + g, MAX_FALL)
 
-        # horizontal movement + wrap
+        # horizontal movement + edge walls
         self.rect.x += int(round(self.vx))
         self._collide_x(game)
-        if self.rect.right < 0:
-            self.rect.left = SCREEN_W
-        if self.rect.left > SCREEN_W:
-            self.rect.right = 0
+        if self.rect.left < 0:
+            self.rect.left = 0
+            if self.vx < 0:
+                self.vx = 0
+        if self.rect.right > SCREEN_W:
+            self.rect.right = SCREEN_W
+            if self.vx > 0:
+                self.vx = 0
 
         # vertical movement
         prev_bottom = self.rect.bottom
@@ -1795,11 +1798,13 @@ class Enemy:
             )
             self.vy = 0
 
-        # screen wrap horizontally
-        if self.rect.right < 0:
-            self.rect.left = SCREEN_W
-        if self.rect.left > SCREEN_W:
-            self.rect.right = 0
+        # edge walls — turn around instead of wrapping
+        if self.rect.left < 0:
+            self.rect.left = 0
+            self.vx = abs(self.vx) or self.base_speed * self.speed_mult
+        if self.rect.right > SCREEN_W:
+            self.rect.right = SCREEN_W
+            self.vx = -(abs(self.vx) or self.base_speed * self.speed_mult)
 
         if self.flash > 0:
             self.flash -= 1
@@ -2226,7 +2231,7 @@ class Game:
         # crate pickup
         if self.crate and self.player.rect.colliderect(self.crate.rect):
             self.score += 1
-            name = random.choice(WEAPON_NAMES)
+            name = random.choice([w for w in WEAPON_NAMES if w != self.player.weapon])
             self.player.switch_weapon(name)
             self._spawn_crate()
         if self.crate:
@@ -2408,12 +2413,10 @@ class Game:
     def _draw_flame_cone(self, surf, fc: FlameCone):
         d = fc.dir
         x, y = fc.x, fc.y
-        for i in range(8):
-            ox = d * (i * 6 + random.randint(-1, 1))
+        for i in range(22):
+            ox = d * (i * 7 + random.randint(-1, 1))
             oy = random.randint(-6, 6) + math.sin(pygame.time.get_ticks() * 0.02 + i) * 3
-            r = 10 - i
-            if r < 2:
-                continue
+            r = max(2, 10 - (i * 3) // 4)
             pygame.draw.circle(surf, (255, 80, 30), (int(x + ox), int(y + oy)), r)
             pygame.draw.circle(surf, (255, 180, 50), (int(x + ox), int(y + oy)), max(1, r - 3))
             pygame.draw.circle(surf, (255, 240, 180), (int(x + ox), int(y + oy)), max(1, r - 6))
